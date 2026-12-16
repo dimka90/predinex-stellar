@@ -4,173 +4,15 @@ This runbook covers deployment, monitoring, incident response, and emergency pro
 
 ---
 
-## Part 1: Deployment Procedures
+## Deployment Procedures
 
-### Prerequisites
+For full deployment instructions, including testnet and mainnet, please refer to the [Deployment Guide](deployment.md).
 
-- Stellar CLI installed and configured
-- Rust toolchain with `wasm32-unknown-unknown` target
-- Admin and deployer keys in secure storage (hardware wallet or sealed vault)
-- Access to Vercel deployment settings (for web frontend)
-- Monitoring and alerting configured (Sentry, ValidationCloud)
-
-### Testnet Deployment
-
-#### Step 1: Build the Contract
-
+### Graceful Service Shutdown & Smoke Check
+For verifying clean worker exit on SIGTERM, connection draining, and audit logging during deployments, see [`docs/GRACEFUL_SHUTDOWN.md`](./GRACEFUL_SHUTDOWN.md).
 ```bash
-cd contracts/predinex
-cargo build --target wasm32-unknown-unknown --release
-stellar contract optimize --wasm target/wasm32-unknown-unknown/release/predinex.wasm
+python3 scripts/check-graceful-shutdown.py --command "node dist/server.js" --port 3001
 ```
-
-Verify the optimized WASM:
-```bash
-ls -lh target/wasm32-unknown-unknown/release/predinex.optimized.wasm
-```
-
-#### Step 2: Deploy to Testnet
-
-```bash
-stellar contract deploy \
-  --wasm target/wasm32-unknown-unknown/release/predinex.optimized.wasm \
-  --source admin \
-  --network testnet
-```
-
-**Output:** The command returns a `CONTRACT_ID`. Save this in a secure location or environment variable:
-```bash
-export TESTNET_CONTRACT_ID="CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX..."
-echo $TESTNET_CONTRACT_ID
-```
-
-#### Step 3: Initialize the Contract
-
-```bash
-stellar contract invoke \
-  --id $TESTNET_CONTRACT_ID \
-  --source admin \
-  --network testnet \
-  -- initialize \
-  --admin <ADMIN_ADDRESS> \
-  --treasury_recipient <TREASURY_ADDRESS>
-```
-
-### Testnet Verification
-
-#### Verify Contract ID
-
-Confirm the deployed contract address:
-```bash
-stellar contract info \
-  --id $TESTNET_CONTRACT_ID \
-  --network testnet
-```
-
-#### Verify SAC (Stellar Asset Contract)
-
-Ensure the underlying token is properly configured:
-```bash
-stellar contract invoke \
-  --id $TESTNET_CONTRACT_ID \
-  --source admin \
-  --network testnet \
-  -- get_token
-```
-
-Expected output: SAC address for the configured token (e.g., USDC).
-
-#### Frontend Configuration Check
-
-Update `web/.env.local` (or Vercel secrets):
-```
-NEXT_PUBLIC_SOROBAN_CONTRACT_ID=<TESTNET_CONTRACT_ID>
-NEXT_PUBLIC_SOROBAN_NETWORK=testnet
-NEXT_PUBLIC_SOROBAN_RPC_URL=https://soroban-testnet.stellar.org
-```
-
-Verify in the frontend by checking `/api/config` response:
-```bash
-curl https://<testnet-frontend-url>/api/config
-```
-
-### Mainnet Deployment Checklist
-
-Complete **all items** before proceeding:
-
-- [ ] **Code review**: Two senior team members reviewed all contract changes
-- [ ] **Testnet validation**: All features tested on testnet for minimum 48 hours
-- [ ] **Security audit**: Contract passed external audit (if applicable)
-- [ ] **Backup keys**: Admin and treasury keys backed up in hardware wallet + secure vault
-- [ ] **Multi-sig**: Admin account requires M-of-N signatures (recommend 2-of-3)
-- [ ] **Monitoring active**: Sentry, ValidationCloud, and dashboard alerts configured
-- [ ] **Communication plan**: Incident response team identified and on standby
-- [ ] **Rollback plan**: Previous contract WASM hash and deployment procedure documented
-- [ ] **Dry-run**: Exact mainnet steps executed on testnet successfully
-- [ ] **Funding verified**: Contract wallet has sufficient XLM for operations
-- [ ] **Web frontend ready**: Mainnet environment tested and staged
-
-### Mainnet Deployment Steps
-
-1. **Build & Verify Contract**
-   ```bash
-   cd contracts/predinex
-   cargo build --target wasm32-unknown-unknown --release
-   stellar contract optimize --wasm target/wasm32-unknown-unknown/release/predinex.wasm
-   
-   # Compute WASM hash for verification (see bytecode verification workflow)
-   sha256sum target/wasm32-unknown-unknown/release/predinex.optimized.wasm
-   ```
-
-2. **Deploy with Multi-Sig**
-   ```bash
-   stellar contract deploy \
-     --wasm target/wasm32-unknown-unknown/release/predinex.optimized.wasm \
-     --source admin-multisig \
-     --network mainnet
-   ```
-
-3. **Record Contract ID**
-   ```bash
-   export MAINNET_CONTRACT_ID="<returned-contract-id>"
-   
-   # Verify bytecode matches audited hash
-   stellar contract fetch --id $MAINNET_CONTRACT_ID --network mainnet \
-     > /tmp/mainnet.wasm
-   sha256sum /tmp/mainnet.wasm  # Should match pre-deployment hash
-   ```
-
-4. **Initialize Contract**
-   ```bash
-   stellar contract invoke \
-     --id $MAINNET_CONTRACT_ID \
-     --source admin-multisig \
-     --network mainnet \
-     -- initialize \
-     --admin <MAINNET_ADMIN_ADDRESS> \
-     --treasury_recipient <MAINNET_TREASURY_ADDRESS>
-   ```
-
-5. **Update Frontend Environment**
-   ```bash
-   # Update Vercel secrets
-   vercel env add NEXT_PUBLIC_SOROBAN_CONTRACT_ID=$MAINNET_CONTRACT_ID --prod
-   ```
-
-6. **Smoke Test**
-   - Create a small test pool via UI
-   - Place small bets from multiple accounts
-   - Verify events appear in explorer
-   - Check dashboard displays pools correctly
-
-7. **Gradual Rollout**
-   - Day 1: Announce maintenance window, direct users to testnet
-   - Hour 1: Deploy frontend update (no contract change)
-   - Hour 2: Deploy contract, run smoke tests
-   - Hour 4+: Monitor dashboard, watch error tracking
-   - Day 2: Resume normal operations if stable
-
----
 
 ## Part 2: Monitoring Runbook
 
@@ -201,6 +43,7 @@ Complete **all items** before proceeding:
 | Metric | Description | Alert When |
 |--------|-------------|-----------|
 | Protocol fee collected | Running total of treasury fees | Drops >50% month-over-month |
+| Fee accumulator growth | Growth of cumulative `treasury_credited` over 15 minutes | `delta > max(25% of baseline, 100 XLM)`; see [Fee Accumulator Growth Monitoring](./FEE_ACCUMULATOR_MONITORING.md) |
 | Participant count | Avg bettors per pool | <2 (no market) |
 | Win/loss distribution | Pool outcome probabilities | Skewed >90/10 |
 | Rate limit triggers | Wallets hitting rate limit | >5% of active users |
@@ -211,7 +54,8 @@ Complete **all items** before proceeding:
 | Metric | Description | Alert When |
 |--------|-------------|-----------|
 | RPC latency | Time to get_pool response | >2s |
-| Event indexing lag | Time behind latest ledger | >5 minutes |
+| Event indexing lag | `predinex_indexer_lag_ledgers` behind the chain head | >60 ledgers (~5 minutes) |
+| Oracle feed age | `predinex_oracle_feed_age_seconds` per feed | >900 seconds |
 | Storage size | Ledger entry count | >100,000 entries |
 | TTL extensions | Per-day maintenance transactions | >1000 txns/day |
 | Gas costs | Avg stroops per transaction | >2x historical average |
@@ -242,12 +86,15 @@ Complete **all items** before proceeding:
      annotations:
        summary: "Create pool failure rate >2%"
    
-   - alert: LargeVolumeSpike
-     expr: increase(place_bet_volume[1h]) > 2 * avg_over_time(place_bet_volume[7d])
-     for: 15m
-     labels:
-       severity: warning
-   ```
+    - alert: LargeVolumeSpike
+      expr: increase(place_bet_volume[1h]) > 2 * avg_over_time(place_bet_volume[7d])
+      for: 15m
+      labels:
+        severity: warning
+    ```
+
+    Scrape `GET /api/observability/metrics` with an admin `x-api-key` header for the indexer lag and oracle freshness gauges. See [Indexer Lag Monitoring](./INDEXER_LAG_MONITORING.md) and [Oracle Feed Freshness Monitoring](./ORACLE_FRESHNESS_MONITORING.md) for thresholds, alert metadata, and response steps.
+
 
 #### Event Indexing Queries
 
@@ -395,10 +242,10 @@ soroban-rpc-client health-check
 
 **For financial threats:**
 ```bash
-# Freeze entire contract
+# Pause entire contract (admin or treasury recipient only; see PAUSED_CONTRACT_RUNBOOK.md)
 stellar contract invoke --id $CONTRACT_ID \
-  --source freeze_admin --network mainnet \
-  -- set_paused --paused true
+  --source admin --network mainnet \
+  -- set_paused --caller $ADMIN --paused true
 
 # Freeze specific pool
 stellar contract invoke --id $CONTRACT_ID \
@@ -637,6 +484,16 @@ spec:
 
 ### Data Recovery
 
+#### Automated Backup Restore Drill (CI & Local)
+For automated verification of backup fixtures, schema integrity, and representative rows, see [`docs/BACKUP_RESTORE_DRILL.md`](./BACKUP_RESTORE_DRILL.md).
+```bash
+# Validate fixture locally without database:
+bash scripts/drill-backup-restore.sh --lint-only
+
+# Run full restore against a throwaway/scratch database:
+DATABASE_URL=postgresql://postgres:postgres@localhost:5432/predinex_drill bash scripts/drill-backup-restore.sh
+```
+
 #### Recover from Database Backup
 
 ```bash
@@ -784,23 +641,25 @@ If mainnet admin key is lost/compromised:
 **When to use:** Any critical issue requiring immediate user action halt
 
 ```bash
-# Pause contract (no bets, no claims, no new pools)
+# Pause contract (no bets, claims, refunds or settlements)
+# Caller must be the admin or treasury recipient — the freeze admin is rejected.
 stellar contract invoke --id $CONTRACT_ID \
-  --source freeze_admin --network mainnet \
-  -- set_paused --paused true
+  --source admin --network mainnet \
+  -- set_paused --caller $ADMIN --paused true
 
 # Resume contract
 stellar contract invoke --id $CONTRACT_ID \
-  --source freeze_admin --network mainnet \
-  -- set_paused --paused false
+  --source admin --network mainnet \
+  -- set_paused --caller $ADMIN --paused false
 ```
 
 **Effects:**
-- ✅ No new pools can be created
 - ✅ No new bets can be placed
-- ✅ No claims processed
-- ❌ Existing pools cannot be modified
-- ❌ Settled pools cannot be claimed
+- ✅ No claims, refunds or settlements processed
+- ⚠️ Pool creation is **not** blocked
+- ⚠️ Treasury withdrawals, admin/fee setters, disputes and `finalize_resolution` still work
+
+See [`PAUSED_CONTRACT_RUNBOOK.md`](./PAUSED_CONTRACT_RUNBOOK.md) for the full caller-impact table, unpause checklist and post-incident checks.
 
 **Recovery:** Deploy fixed contract or `set_paused(false)`
 

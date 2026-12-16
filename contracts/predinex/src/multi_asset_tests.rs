@@ -54,6 +54,7 @@ fn setup_ma() -> MaEnv<'static> {
 
 /// Helper: create a basic two-outcome multi-asset pool with base + alt tokens.
 fn make_ma_pool(t: &MaEnv, creator: &Address) -> u32 {
+    t.base_admin.mint(creator, &(MIN_CREATOR_DEPOSIT * 10));
     let mut allowed = Vec::new(&t.env);
     allowed.push_back(t.base_token.clone());
     allowed.push_back(t.alt_token.clone());
@@ -71,6 +72,7 @@ fn make_ma_pool(t: &MaEnv, creator: &Address) -> u32 {
         &3_600u64,
         &allowed,
         &None,
+        &MIN_CREATOR_DEPOSIT,
         &None::<u64>,
     )
 }
@@ -178,57 +180,73 @@ fn ma_3_place_bet_with_unsupported_token_fails() {
     assert_eq!(result, Err(Ok(ContractError::UnsupportedToken)));
 }
 
-/// ma_4: Bet with a token that has no exchange rate set returns ExchangeRateNotSet.
+/// Creation validates the whole token list before charging or allocating a pool ID.
 #[test]
-fn ma_4_place_bet_without_exchange_rate_fails() {
+fn creation_rejects_empty_and_partially_approved_collateral() {
     let t = setup_ma();
     let creator = Address::generate(&t.env);
-    let _user = Address::generate(&t.env);
-
-    // Set rate for base but NOT for alt before pool creation — pool creation
-    // should fail since all tokens need a rate at creation time.
-    t.client
-        .set_token_exchange_rate(&t.treasury, &t.base_token, &10_000i128);
-    t.client
-        .set_token_exchange_rate(&t.treasury, &t.alt_token, &5_000i128);
-
-    let pool_id = make_ma_pool(&t, &creator);
-
-    // Now remove the alt rate by overwriting storage directly is not feasible,
-    // so instead we use a freshly registered token that has never had a rate set
-    // and try to insert it via a direct storage-skipping approach. The simplest
-    // way is to register a new token, skip set_token_exchange_rate for it, then
-    // verify pool creation rejects it.
-    let no_rate_asset = t.env.register_stellar_asset_contract_v2(t.treasury.clone());
-    let no_rate_token = no_rate_asset.address();
-
-    // Attempt to create a pool that includes the no-rate token.
-    let mut allowed = Vec::new(&t.env);
-    allowed.push_back(t.base_token.clone());
-    allowed.push_back(no_rate_token.clone());
-
-    let create_result = t.client.try_create_multi_asset_pool(
-        &creator,
-        &String::from_str(&t.env, "No Rate Pool"),
-        &String::from_str(&t.env, "desc"),
-        &{
-            let mut v = Vec::new(&t.env);
-            v.push_back(String::from_str(&t.env, "Yes"));
-            v.push_back(String::from_str(&t.env, "No"));
-            v
-        },
-        &3_600u64,
-        &allowed,
-        &None::<String>,
-        &None::<u64>,
-    );
-    assert_eq!(create_result, Err(Ok(ContractError::ExchangeRateNotSet)));
-
-    // Additionally verify get_token_exchange_rate returns None for unregistered token.
-    assert_eq!(t.client.get_token_exchange_rate(&no_rate_token), None);
-
-    let _ = pool_id; // suppress unused warning
+    t.base_admin.mint(&creator, &MIN_CREATOR_DEPOSIT);
+    t.client.set_token_exchange_rate(&t.treasury, &t.base_token, &10_000);
+    let outcomes = soroban_sdk::vec![
+        &t.env, String::from_str(&t.env, "Yes"), String::from_str(&t.env, "No")
+    ];
+    let balance = token::Client::new(&t.env, &t.base_token);
+    let count = t.client.get_pool_count();
+    for allowed in [
+        Vec::new(&t.env),
+        soroban_sdk::vec![&t.env, t.base_token.clone(), t.alt_token.clone()],
+    ] {
+        let result = t.client.try_create_multi_asset_pool(
+            &creator, &String::from_str(&t.env, "Collateral"), &String::from_str(&t.env, "Market"),
+            &outcomes, &3_600, &allowed, &None, &MIN_CREATOR_DEPOSIT, &None,
+        );
+        assert_eq!(result, Err(Ok(ContractError::UnsupportedToken)));
+        assert_eq!(t.client.get_pool_count(), count);
+        assert_eq!(balance.balance(&creator), MIN_CREATOR_DEPOSIT);
+    }
 }
+
+#[test]
+fn payout_share_checks_zero_and_maximum_balances() {
+    let share = PredinexContract::calc_payout_share;
+    assert_eq!(share(0, i128::MAX, 1), Some(0));
+    assert_eq!(share(1, 0, 1), Some(0));
+    assert_eq!(share(0, 0, 0), None);
+    assert_eq!(share(i128::MAX, i128::MAX, i128::MAX), Some(i128::MAX));
+    assert_eq!(share(2, i128::MAX, 3), None);
+    assert_eq!(share(1, -1, 2), None);
+}
+
+#[test]
+fn overflowing_multi_asset_claim_keeps_the_position_and_escrow() {
+    let t = setup_ma();
+    let creator = Address::generate(&t.env);
+    t.client.set_token_exchange_rate(&t.treasury, &t.base_token, &10_000);
+    t.client.set_token_exchange_rate(&t.treasury, &t.alt_token, &10_000);
+    let pool = make_ma_pool(&t, &creator);
+    let winner = Address::generate(&t.env);
+    let other = Address::generate(&t.env);
+    for (user, amount) in [(&winner, 200), (&other, 100)] {
+        t.base_admin.mint(user, &amount);
+        t.client.place_multi_asset_bet(user, &pool, &0, &amount, &t.base_token, &None);
+    }
+    t.env.ledger().with_mut(|l| l.timestamp = 5_000);
+    t.client.settle_pool(&creator, &pool, &0);
+    // Isolate the numeric boundary without minting an impossible token supply.
+    t.env.as_contract(&t.client.address, || {
+        t.env.storage().persistent().set(&DataKey::PoolTokenDeposit(pool, t.alt_token.clone()), &i128::MAX);
+    });
+    let balance = token::Client::new(&t.env, &t.base_token);
+    let escrow = balance.balance(&t.client.address);
+    assert!(matches!(
+        t.client.try_claim_multi_asset_winnings(&winner, &pool),
+        Err(Ok(ContractError::PoolTotalOverflow))
+    ));
+    assert_eq!(balance.balance(&t.client.address), escrow);
+    assert_eq!(balance.balance(&winner), 0);
+    assert_eq!(t.client.get_user_bet(&pool, &winner).unwrap().total_bet, 200);
+}
+
 
 /// ma_5: Two-token pool settle — sole winner receives proportional share of both tokens.
 #[test]
@@ -517,22 +535,10 @@ fn ma_867_1_leaderboard_populated_after_multi_asset_bets() {
     t.base_admin.mint(&user_a, &2_000i128);
     t.base_admin.mint(&user_b, &3_000i128);
 
-    t.client.place_multi_asset_bet(
-        &user_a,
-        &pool_id,
-        &0u32,
-        &1_000i128,
-        &t.base_token,
-        &None,
-    );
-    t.client.place_multi_asset_bet(
-        &user_b,
-        &pool_id,
-        &1u32,
-        &2_000i128,
-        &t.base_token,
-        &None,
-    );
+    t.client
+        .place_multi_asset_bet(&user_a, &pool_id, &0u32, &1_000i128, &t.base_token, &None);
+    t.client
+        .place_multi_asset_bet(&user_b, &pool_id, &1u32, &2_000i128, &t.base_token, &None);
 
     let leaderboard = t.client.get_leaderboard(&pool_id, &50u32, &None::<Address>);
     assert_eq!(
@@ -564,47 +570,345 @@ fn ma_867_2_participant_count_matches_pool_bettors() {
     t.alt_admin.mint(&user_a, &100i128);
     t.alt_admin.mint(&user_b, &200i128);
 
-    t.client.place_multi_asset_bet(
-        &user_a,
-        &pool_id,
-        &0u32,
-        &50i128,
-        &t.alt_token,
-        &None,
-    );
+    t.client
+        .place_multi_asset_bet(&user_a, &pool_id, &0u32, &50i128, &t.alt_token, &None);
 
     let count_after_first = t.client.get_participant_count(&pool_id);
     assert_eq!(count_after_first, 1, "one unique bettor after first bet");
 
-    t.client.place_multi_asset_bet(
-        &user_b,
-        &pool_id,
-        &1u32,
-        &100i128,
-        &t.alt_token,
-        &None,
-    );
+    t.client
+        .place_multi_asset_bet(&user_b, &pool_id, &1u32, &100i128, &t.alt_token, &None);
 
     let count_after_second = t.client.get_participant_count(&pool_id);
-    assert_eq!(
-        count_after_second,
-        2,
-        "two unique bettors after second bet"
-    );
+    assert_eq!(count_after_second, 2, "two unique bettors after second bet");
 
     // A second bet from user_a should NOT increase the count.
-    t.client.place_multi_asset_bet(
-        &user_a,
-        &pool_id,
-        &0u32,
-        &30i128,
-        &t.alt_token,
-        &None,
-    );
+    t.client
+        .place_multi_asset_bet(&user_a, &pool_id, &0u32, &30i128, &t.alt_token, &None);
 
     let count_after_repeat = t.client.get_participant_count(&pool_id);
     assert_eq!(
         count_after_repeat, 2,
         "repeat bet from same user must not increase count"
+    );
+}
+
+/// Parity: single-asset and multi-asset pools with identical normalized stakes
+/// must produce identical payouts via shared helpers.
+#[test]
+fn parity_single_vs_multi_asset_same_normalized_payout() {
+    let t = setup_ma();
+    let creator = Address::generate(&t.env);
+    let winner = Address::generate(&t.env);
+    let loser = Address::generate(&t.env);
+
+    // 1:1 rates for both tokens in this test.
+    t.client
+        .set_token_exchange_rate(&t.treasury, &t.base_token, &10_000i128);
+    t.client
+        .set_token_exchange_rate(&t.treasury, &t.alt_token, &10_000i128);
+
+    // Fund the creator for two pool deposits.
+    t.base_admin.mint(&creator, &(MIN_CREATOR_DEPOSIT * 10));
+
+    // Single-asset pool.
+    let single_id = t.client.create_pool(
+        &creator,
+        &String::from_str(&t.env, "Single"),
+        &String::from_str(&t.env, "Desc"),
+        &String::from_str(&t.env, "Yes"),
+        &String::from_str(&t.env, "No"),
+        &3_600u64,
+        &MIN_CREATOR_DEPOSIT,
+        &None::<u64>,
+    );
+
+    // Multi-asset pool with single token at 1:1 (still flagged multi-asset).
+    let mut allowed = Vec::new(&t.env);
+    allowed.push_back(t.base_token.clone());
+    let multi_id = t.client.create_multi_asset_pool(
+        &creator,
+        &String::from_str(&t.env, "Multi"),
+        &String::from_str(&t.env, "Desc"),
+        &{
+            let mut v = Vec::new(&t.env);
+            v.push_back(String::from_str(&t.env, "Yes"));
+            v.push_back(String::from_str(&t.env, "No"));
+            v
+        },
+        &3_600u64,
+        &allowed,
+        &None::<String>,
+        &MIN_CREATOR_DEPOSIT,
+        &None::<u64>,
+    );
+
+    // Fund both bettors sufficiently for two pools.
+    t.base_admin.mint(&winner, &20_000i128);
+    t.base_admin.mint(&loser, &20_000i128);
+
+    // Identical normalized bets: winner 3k on outcome 0, loser 6k on outcome 1.
+    t.client
+        .place_bet(&winner, &single_id, &0u32, &3_000i128, &None::<Address>);
+    t.client
+        .place_bet(&loser, &single_id, &1u32, &6_000i128, &None::<Address>);
+
+    t.client.place_multi_asset_bet(
+        &winner,
+        &multi_id,
+        &0u32,
+        &3_000i128,
+        &t.base_token,
+        &None::<Address>,
+    );
+    t.client.place_multi_asset_bet(
+        &loser,
+        &multi_id,
+        &1u32,
+        &6_000i128,
+        &t.base_token,
+        &None::<Address>,
+    );
+
+    // Settle both pools on outcome 0.
+    t.env.ledger().with_mut(|l| l.timestamp = 5_000);
+    t.client.settle_pool(&creator, &single_id, &0u32);
+    t.client.settle_pool(&creator, &multi_id, &0u32);
+
+    let single_winnings = t.client.claim_winnings(&winner, &single_id);
+    let multi_res = t.client.claim_multi_asset_winnings(&winner, &multi_id);
+
+    // Total normalized payout must match single-asset winnings.
+    assert_eq!(
+        single_winnings, multi_res.total_normalized,
+        "parity: single and multi normalized payouts must match"
+    );
+    assert_eq!(multi_res.per_asset.len(), 1);
+    assert_eq!(multi_res.per_asset.get(0).unwrap().amount, single_winnings);
+
+    // Direct helper parity: compute_winnings vs per-token calc must agree.
+    let fee_bps = 200i128; // default protocol fee
+    let w1 = PredinexContract::compute_winnings(3_000, 9_000, 3_000, fee_bps).unwrap();
+    let w2 = PredinexContract::calc_payout_share(
+        3_000,
+        9_000 - PredinexContract::calc_protocol_fee(9_000, fee_bps).unwrap(),
+        3_000,
+    )
+    .unwrap();
+    assert_eq!(w1, w2);
+    // Multi per-token helper should also match.
+    let w_multi =
+        PredinexContract::compute_payout_for_outcome(3_000, 9_000, 3_000, fee_bps).unwrap();
+    assert_eq!(w1, w_multi);
+}
+
+/// Parity with mixed token rates: multi-asset pool using two tokens with different
+/// exchange rates must still yield same normalized payout as single-asset pool
+/// with equivalent normalized totals.
+#[test]
+fn parity_single_vs_multi_mixed_token_normalized_parity() {
+    let t = setup_ma();
+    let creator = Address::generate(&t.env);
+    let winner = Address::generate(&t.env);
+    let loser = Address::generate(&t.env);
+
+    // Base 1:1, alt 0.5 (5000 bps).
+    t.client
+        .set_token_exchange_rate(&t.treasury, &t.base_token, &10_000i128);
+    t.client
+        .set_token_exchange_rate(&t.treasury, &t.alt_token, &5_000i128);
+
+    // Fund the creator for two pool deposits.
+    t.base_admin.mint(&creator, &(MIN_CREATOR_DEPOSIT * 10));
+
+    // Single-asset pool: 100 on 0, 100 on 1 => total 200, net 196, winner gets 196.
+    let single_id = t.client.create_pool(
+        &creator,
+        &String::from_str(&t.env, "S"),
+        &String::from_str(&t.env, "D"),
+        &String::from_str(&t.env, "Y"),
+        &String::from_str(&t.env, "N"),
+        &3_600u64,
+        &MIN_CREATOR_DEPOSIT,
+        &None::<u64>,
+    );
+
+    // Multi-asset pool with both tokens allowed.
+    let mut allowed = Vec::new(&t.env);
+    allowed.push_back(t.base_token.clone());
+    allowed.push_back(t.alt_token.clone());
+    let multi_id = t.client.create_multi_asset_pool(
+        &creator,
+        &String::from_str(&t.env, "M"),
+        &String::from_str(&t.env, "D"),
+        &{
+            let mut v = Vec::new(&t.env);
+            v.push_back(String::from_str(&t.env, "Y"));
+            v.push_back(String::from_str(&t.env, "N"));
+            v
+        },
+        &3_600u64,
+        &allowed,
+        &None::<String>,
+        &MIN_CREATOR_DEPOSIT,
+        &None::<u64>,
+    );
+
+    t.base_admin.mint(&winner, &10_000);
+    t.base_admin.mint(&loser, &10_000);
+    t.alt_admin.mint(&winner, &10_000);
+    t.alt_admin.mint(&loser, &10_000);
+
+    // Single bets in normalized units: 100 each side.
+    t.client
+        .place_bet(&winner, &single_id, &0u32, &100i128, &None::<Address>);
+    t.client
+        .place_bet(&loser, &single_id, &1u32, &100i128, &None::<Address>);
+
+    // Multi bets that map to same normalized: winner 200 alt (100 norm) on 0, loser 100 base (100 norm) on 1.
+    t.client.place_multi_asset_bet(
+        &winner,
+        &multi_id,
+        &0u32,
+        &200i128,
+        &t.alt_token,
+        &None::<Address>,
+    );
+    t.client.place_multi_asset_bet(
+        &loser,
+        &multi_id,
+        &1u32,
+        &100i128,
+        &t.base_token,
+        &None::<Address>,
+    );
+
+    t.env.ledger().with_mut(|l| l.timestamp = 5_000);
+    t.client.settle_pool(&creator, &single_id, &0u32);
+    t.client.settle_pool(&creator, &multi_id, &0u32);
+
+    let single_winnings = t.client.claim_winnings(&winner, &single_id);
+    let multi_res = t.client.claim_multi_asset_winnings(&winner, &multi_id);
+
+    // Both should be 196 (200 total, 2% fee =4, net 196 winner gets all).
+    assert_eq!(single_winnings, 196);
+    // Multi's total_normalized currently sums raw per-asset payouts (98+196=294 raw).
+    // For parity we compare normalized value: convert each raw payout via its rate.
+    let mut normalized_sum: i128 = 0;
+    for i in 0..multi_res.per_asset.len() {
+        let entry = multi_res.per_asset.get(i).unwrap();
+        let rate = t
+            .client
+            .get_token_exchange_rate(&entry.token)
+            .unwrap_or(10_000);
+        normalized_sum += entry.amount * rate / 10_000;
+    }
+    assert_eq!(
+        normalized_sum, single_winnings,
+        "mixed-token multi normalized sum must match single"
+    );
+    // Winner bet was in alt, but payout includes both tokens proportionally.
+    assert_eq!(multi_res.per_asset.len(), 2);
+    let mut sum_raw = 0i128;
+    for i in 0..multi_res.per_asset.len() {
+        sum_raw += multi_res.per_asset.get(i).unwrap().amount;
+    }
+    // Sum of raw per-asset (98+196=294) != normalized 196, but normalized sum via rates equals 196.
+    // Verify that raw amounts are correctly computed via shared helpers: each is net * share.
+    // base: net 98 *1, alt: net 196 *1 => as above.
+    assert_eq!(sum_raw, 294);
+}
+
+// ── #1251 — Minimums are checked in base-token units ─────────────────────────
+
+/// A raw amount that clears MIN_BET_AMOUNT but normalises to zero base units
+/// is dust and must be rejected by the contract-wide guard.
+#[test]
+fn ma_1251_dust_guard_uses_normalised_amount() {
+    let t = setup_ma();
+    let creator = Address::generate(&t.env);
+    let user = Address::generate(&t.env);
+
+    t.client
+        .set_token_exchange_rate(&t.treasury, &t.base_token, &10_000i128);
+    // 1 alt unit = 0.1 base units (e.g. a token with one more decimal).
+    t.client
+        .set_token_exchange_rate(&t.treasury, &t.alt_token, &1_000i128);
+    let pool_id = make_ma_pool(&t, &creator);
+    t.alt_admin.mint(&user, &1_000i128);
+
+    // 9 raw units clear the raw MIN_BET_AMOUNT but normalise to 0 base units.
+    let dust = t.client.try_place_multi_asset_bet(
+        &user,
+        &pool_id,
+        &0u32,
+        &9i128,
+        &t.alt_token,
+        &None::<Address>,
+    );
+    assert_eq!(dust, Err(Ok(ContractError::BetBelowMinBet)));
+
+    // 10 raw units normalise to exactly MIN_BET_AMOUNT and are accepted.
+    t.client.place_multi_asset_bet(
+        &user,
+        &pool_id,
+        &0u32,
+        &10i128,
+        &t.alt_token,
+        &None::<Address>,
+    );
+}
+
+/// Per-token limits are denominated in base units, so the same configured
+/// limit represents the same value regardless of the token's exchange rate.
+#[test]
+fn ma_1251_per_token_limits_use_normalised_amount() {
+    let t = setup_ma();
+    let creator = Address::generate(&t.env);
+    let user = Address::generate(&t.env);
+
+    t.client
+        .set_token_exchange_rate(&t.treasury, &t.base_token, &10_000i128);
+    // 1 alt unit = 0.5 base units.
+    t.client
+        .set_token_exchange_rate(&t.treasury, &t.alt_token, &5_000i128);
+    let pool_id = make_ma_pool(&t, &creator);
+
+    // Limits in base units: min 100, max 500 → raw alt range 200..=1000.
+    t.client
+        .set_pool_token_bet_limits(&t.treasury, &pool_id, &t.alt_token, &100i128, &500i128);
+    t.alt_admin.mint(&user, &5_000i128);
+
+    // 150 raw alt clears the raw minimum but is only 75 base units.
+    let low = t.client.try_place_multi_asset_bet(
+        &user,
+        &pool_id,
+        &0u32,
+        &150i128,
+        &t.alt_token,
+        &None::<Address>,
+    );
+    assert_eq!(low, Err(Ok(ContractError::BetBelowMinBet)));
+
+    // 1_002 raw alt = 501 base units, above the base-denominated maximum.
+    let high = t.client.try_place_multi_asset_bet(
+        &user,
+        &pool_id,
+        &0u32,
+        &1_002i128,
+        &t.alt_token,
+        &None::<Address>,
+    );
+    assert_eq!(high, Err(Ok(ContractError::BetAboveMaxBet)));
+
+    // 800 raw alt = 400 base units: above the old raw max (500) but within
+    // the base-denominated range, so it is accepted.
+    t.client.place_multi_asset_bet(
+        &user,
+        &pool_id,
+        &0u32,
+        &800i128,
+        &t.alt_token,
+        &None::<Address>,
     );
 }

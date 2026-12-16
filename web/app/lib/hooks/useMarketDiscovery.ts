@@ -26,6 +26,7 @@ interface UseMarketDiscoveryState {
   paginatedMarkets: ProcessedMarket[];
   isLoading: boolean;
   error: string | null;
+  refreshError: string | null;
   blockHeightWarning: string | null;
   filters: MarketFilters;
   assetOptions: string[];
@@ -33,6 +34,7 @@ interface UseMarketDiscoveryState {
   pagination: PaginationState;
   setSearch: (search: string) => void;
   setStatusFilter: (status: MarketFilters['status']) => void;
+  setResolutionFilter: (resolution: MarketFilters['resolution']) => void;
   setAssetFilter: (asset: string) => void;
   setMinVolume: (minVolume: string) => void;
   setMaxVolume: (maxVolume: string) => void;
@@ -71,6 +73,7 @@ export function useMarketDiscovery(options: UseMarketDiscoveryOptions = {}): Use
   const [allMarkets, setAllMarkets] = useState<ProcessedMarket[]>(cacheSnapshot.markets);
   const [isLoading, setIsLoading] = useState<boolean>(() => !cacheSnapshot.isFresh);
   const [error, setError] = useState<string | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const [filters, setFiltersState] = useState<MarketFilters>(() =>
     normalizeMarketFilters(initialFilters ?? DEFAULT_MARKET_FILTERS)
   );
@@ -126,6 +129,7 @@ export function useMarketDiscovery(options: UseMarketDiscoveryOptions = {}): Use
       setAllMarkets(processedMarkets);
       hasAnyMarketsRef.current = processedMarkets.length > 0;
       setBlockHeightWarning(readBlockHeightWarning());
+      setRefreshError(null);
     } catch (err) {
       if (!isCurrentRequest()) return;
 
@@ -134,8 +138,7 @@ export function useMarketDiscovery(options: UseMarketDiscoveryOptions = {}): Use
       const message = getConnectivityMessage(issue, 'Loading markets');
 
       if (hasAnyMarketsRef.current) {
-        setError(null);
-        setBlockHeightWarning(message);
+        setRefreshError(message);
       } else {
         setError(message);
       }
@@ -189,6 +192,10 @@ export function useMarketDiscovery(options: UseMarketDiscoveryOptions = {}): Use
     updateFilters({ status: value });
   }, [updateFilters]);
 
+  const setResolutionFilter = useCallback((value: MarketFilters['resolution']) => {
+    updateFilters({ resolution: value });
+  }, [updateFilters]);
+
   const setAssetFilter = useCallback((value: string) => {
     updateFilters({ asset: value });
   }, [updateFilters]);
@@ -236,6 +243,7 @@ export function useMarketDiscovery(options: UseMarketDiscoveryOptions = {}): Use
     paginatedMarkets,
     isLoading,
     error,
+    refreshError,
     blockHeightWarning,
     filters,
     assetOptions,
@@ -243,6 +251,7 @@ export function useMarketDiscovery(options: UseMarketDiscoveryOptions = {}): Use
     pagination,
     setSearch,
     setStatusFilter,
+    setResolutionFilter,
     setAssetFilter,
     setMinVolume,
     setMaxVolume,

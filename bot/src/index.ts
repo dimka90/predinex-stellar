@@ -10,13 +10,15 @@
  */
 
 import { loadConfig } from "./config.js";
-import { setLogLevel, logger } from "./logger.js";
+import { setLogLevel, logger, serializeError } from "./logger.js";
 import { Poller } from "./poller.js";
 import { HealthServer } from "./health.js";
+import { initWorkerTracing, shutdownWorkerTracing } from "./tracing.js";
 
 async function main(): Promise<void> {
   const config = loadConfig();
   setLogLevel(config.logLevel);
+  initWorkerTracing();
 
   logger.info("Predinex Settlement Bot initialising", {
     version: "1.0.0",
@@ -26,6 +28,7 @@ async function main(): Promise<void> {
     autoSettleEnabled: config.autoSettleEnabled,
     pollIntervalMs: config.pollIntervalMs,
     batchSize: config.batchSize,
+    upstreamTimeoutMs: config.upstreamTimeoutMs,
     maxRetries: config.maxRetries,
     webhook: config.webhookUrl ? "configured" : "disabled",
     healthCheck: config.healthCheckEnabled
@@ -58,18 +61,22 @@ async function main(): Promise<void> {
 
   // ── Graceful shutdown ─────────────────────────────────────────────────────
   let shuttingDown = false;
+  let hadErrors = false;
+
   const shutdown = (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info(`Received ${signal}, shutting down gracefully…`);
     poller.stop();
     void healthServer?.stop();
+    void shutdownWorkerTracing();
   };
 
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));
 
   process.on("uncaughtException", (err) => {
+    hadErrors = true;
     logger.error("Uncaught exception", {
       error: String(err),
       stack: err.stack,
@@ -79,15 +86,26 @@ async function main(): Promise<void> {
   });
 
   process.on("unhandledRejection", (reason) => {
+    hadErrors = true;
     logger.error("Unhandled promise rejection", { reason: String(reason) });
     setTimeout(() => process.exit(1), 200);
   });
 
   await poller.start();
-  process.exit(0);
+  await shutdownWorkerTracing();
+
+  const { errorCount } = poller.getMetrics();
+  const exitCode = hadErrors || errorCount > 0 ? 1 : 0;
+  if (exitCode !== 0) {
+    logger.warn("Exiting with non-zero status due to errors during operation", {
+      uncaughtErrors: hadErrors,
+      settlementErrors: errorCount,
+    });
+  }
+  process.exit(exitCode);
 }
 
 main().catch((err) => {
-  console.error("[fatal]", err);
+  logger.error("fatal_error", serializeError(err));
   process.exit(1);
 });

@@ -1,8 +1,9 @@
-import { TOKEN_SYMBOL, unitsToStroops } from '@/lib/formatting';
+import { TOKEN_SYMBOL, unitsToStroops } from '@/app/lib/formatting';
 import type {
   MarketFilters,
   MarketStatusFilter,
   ProcessedMarket,
+  ResolutionFilter,
   SortOption,
   TimeRangeFilter,
 } from './market-types';
@@ -10,6 +11,7 @@ import type {
 export const DEFAULT_MARKET_FILTERS: MarketFilters = {
   search: '',
   status: 'all',
+  resolution: 'all',
   asset: 'all',
   minVolume: '',
   maxVolume: '',
@@ -17,7 +19,15 @@ export const DEFAULT_MARKET_FILTERS: MarketFilters = {
   sortBy: 'newest',
 };
 
-const STATUS_VALUES = new Set<MarketStatusFilter>(['all', 'open', 'settled', 'disputed', 'frozen']);
+const STATUS_VALUES = new Set<MarketStatusFilter>([
+  'all',
+  'open',
+  'settled',
+  'disputed',
+  'frozen',
+  'expired',
+]);
+const RESOLUTION_VALUES = new Set<ResolutionFilter>(['all', 'open', 'resolving', 'resolved']);
 const SORT_VALUES = new Set<SortOption>(['newest', 'ending-soon', 'volume', 'participants']);
 const TIME_RANGE_VALUES = new Set<TimeRangeFilter>([
   'all',
@@ -27,7 +37,6 @@ const TIME_RANGE_VALUES = new Set<TimeRangeFilter>([
   'created-30d',
 ]);
 
-const BLOCKS_PER_DAY = 144;
 const SECONDS_PER_DAY = 86_400;
 
 export function normalizeAssetType(asset?: string): string {
@@ -45,6 +54,12 @@ function normalizeStatus(value: string | null): MarketStatusFilter {
   return STATUS_VALUES.has(value as MarketStatusFilter) ? (value as MarketStatusFilter) : DEFAULT_MARKET_FILTERS.status;
 }
 
+function normalizeResolution(value: string | null): ResolutionFilter {
+  return RESOLUTION_VALUES.has(value as ResolutionFilter)
+    ? (value as ResolutionFilter)
+    : DEFAULT_MARKET_FILTERS.resolution;
+}
+
 function normalizeSort(value: string | null): SortOption {
   return SORT_VALUES.has(value as SortOption) ? (value as SortOption) : DEFAULT_MARKET_FILTERS.sortBy;
 }
@@ -59,6 +74,7 @@ export function normalizeMarketFilters(filters: Partial<MarketFilters>): MarketF
   return {
     search: filters.search?.trim() ?? DEFAULT_MARKET_FILTERS.search,
     status: normalizeStatus(filters.status ?? null),
+    resolution: normalizeResolution(filters.resolution ?? null),
     asset: filters.asset?.trim() || DEFAULT_MARKET_FILTERS.asset,
     minVolume: filters.minVolume?.trim() ?? DEFAULT_MARKET_FILTERS.minVolume,
     maxVolume: filters.maxVolume?.trim() ?? DEFAULT_MARKET_FILTERS.maxVolume,
@@ -71,6 +87,7 @@ export function parseMarketFiltersFromParams(params: URLSearchParams): MarketFil
   return {
     search: params.get('q') ?? '',
     status: normalizeStatus(params.get('status')),
+    resolution: normalizeResolution(params.get('resolution')),
     asset: params.get('asset') ?? DEFAULT_MARKET_FILTERS.asset,
     minVolume: params.get('minVolume') ?? '',
     maxVolume: params.get('maxVolume') ?? '',
@@ -85,6 +102,9 @@ export function marketFiltersToParams(filters: MarketFilters): URLSearchParams {
 
   if (normalized.search) params.set('q', normalized.search);
   if (normalized.status !== DEFAULT_MARKET_FILTERS.status) params.set('status', normalized.status);
+  if (normalized.resolution !== DEFAULT_MARKET_FILTERS.resolution) {
+    params.set('resolution', normalized.resolution);
+  }
   if (normalized.asset !== DEFAULT_MARKET_FILTERS.asset) params.set('asset', normalized.asset);
   if (normalized.minVolume) params.set('minVolume', normalized.minVolume);
   if (normalized.maxVolume) params.set('maxVolume', normalized.maxVolume);
@@ -104,12 +124,27 @@ export function getMarketAssetOptions(markets: ProcessedMarket[]): string[] {
   return [...assets].sort();
 }
 
+// #1703 — roll the five fine-grained statuses up into the three resolution
+// stages shown in the resolution filter above the market table.
+function matchesResolution(market: ProcessedMarket, resolution: ResolutionFilter): boolean {
+  if (resolution === 'all') return true;
+  if (resolution === 'open') return market.status === 'active';
+  if (resolution === 'resolved') return market.status === 'settled';
+  // 'resolving' — expired or disputed markets are past their close but have
+  // not yet reached a final settled state; 'frozen' is admin-gated and lives
+  // outside the resolution lifecycle.
+  return market.status === 'expired' || market.status === 'disputed';
+}
+
 function matchesStatus(market: ProcessedMarket, status: MarketStatusFilter): boolean {
   if (status === 'all') return true;
   if (status === 'open') return market.status === 'active';
   if (status === 'settled') return market.status === 'settled';
   if (status === 'frozen') return market.status === 'frozen';
   if (status === 'disputed') return market.status === 'disputed';
+  // #1537 — expired markets are produced by processMarketData but were
+  // unreachable through the status filter, so they only ever surfaced under "all".
+  if (status === 'expired') return market.status === 'expired';
   return false;
 }
 
@@ -117,11 +152,11 @@ function matchesTimeRange(market: ProcessedMarket, timeRange: TimeRangeFilter, n
   if (timeRange === 'all') return true;
 
   if (timeRange === 'ending-24h') {
-    return market.status === 'active' && market.timeRemaining !== null && market.timeRemaining <= BLOCKS_PER_DAY;
+    return market.status === 'active' && market.timeRemaining !== null && market.timeRemaining <= SECONDS_PER_DAY;
   }
 
   if (timeRange === 'ending-7d') {
-    return market.status === 'active' && market.timeRemaining !== null && market.timeRemaining <= BLOCKS_PER_DAY * 7;
+    return market.status === 'active' && market.timeRemaining !== null && market.timeRemaining <= SECONDS_PER_DAY * 7;
   }
 
   if (market.createdAt < 1_000_000_000) return true;
@@ -139,8 +174,8 @@ export function filterAndSortMarkets(
   const query = normalized.search.toLowerCase();
   const minVolume = normalizeNumberInput(normalized.minVolume);
   const maxVolume = normalizeNumberInput(normalized.maxVolume);
-  const minVolumeStroops = minVolume === null ? null : unitsToStroops(Math.round(minVolume));
-  const maxVolumeStroops = maxVolume === null ? null : unitsToStroops(Math.round(maxVolume));
+  const minVolumeStroops = minVolume === null ? null : unitsToStroops(BigInt(Math.round(minVolume)));
+  const maxVolumeStroops = maxVolume === null ? null : unitsToStroops(BigInt(Math.round(maxVolume)));
   const selectedAsset = normalized.asset.toLowerCase();
 
   const filtered = markets.filter((market) => {
@@ -160,6 +195,7 @@ export function filterAndSortMarkets(
     }
 
     if (!matchesStatus(market, normalized.status)) return false;
+    if (!matchesResolution(market, normalized.resolution)) return false;
 
     if (selectedAsset !== 'all' && normalizeAssetType(market.assetType).toLowerCase() !== selectedAsset) {
       return false;
@@ -174,14 +210,15 @@ export function filterAndSortMarkets(
   const sorted = [...filtered];
   switch (normalized.sortBy) {
     case 'volume':
-      sorted.sort((a, b) => b.totalVolume - a.totalVolume || b.createdAt - a.createdAt);
+      sorted.sort((a, b) => b.totalVolume - a.totalVolume || b.createdAt - a.createdAt || b.poolId - a.poolId);
       break;
     case 'participants':
       sorted.sort(
         (a, b) =>
           (b.participantCount ?? 0) - (a.participantCount ?? 0) ||
           b.totalVolume - a.totalVolume ||
-          b.createdAt - a.createdAt,
+          b.createdAt - a.createdAt ||
+          b.poolId - a.poolId,
       );
       break;
     case 'ending-soon':
@@ -190,8 +227,14 @@ export function filterAndSortMarkets(
         const bActive = b.status === 'active' && b.timeRemaining !== null;
         if (aActive && !bActive) return -1;
         if (bActive && !aActive) return 1;
-        if (aActive && bActive) return (a.timeRemaining ?? Infinity) - (b.timeRemaining ?? Infinity);
-        return b.createdAt - a.createdAt;
+        if (aActive && bActive) {
+          return (
+            (a.timeRemaining ?? Infinity) - (b.timeRemaining ?? Infinity) ||
+            b.totalVolume - a.totalVolume ||
+            b.poolId - a.poolId
+          );
+        }
+        return b.createdAt - a.createdAt || b.poolId - a.poolId;
       });
       break;
     case 'newest':

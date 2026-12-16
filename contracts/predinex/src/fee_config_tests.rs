@@ -79,24 +79,24 @@ fn set_fee_config_updates_rate_and_recipient() {
     assert_eq!(got, recipient);
 }
 
-/// The maximum (100% = 10_000 bps) is accepted at the boundary.
+/// The maximum (10% = 1_000 bps) is accepted at the boundary.
 #[test]
 fn set_fee_config_accepts_max_boundary() {
     let (env, client, _cid, admin, _token) = setup();
     let recipient = Address::generate(&env);
 
-    client.set_fee_config(&admin, &10_000, &recipient);
+    client.set_fee_config(&admin, &1_000, &recipient);
 
-    assert_eq!(client.get_fee_config().0, 10_000);
+    assert_eq!(client.get_fee_config().0, 1_000);
 }
 
-/// A rate above 10_000 bps is rejected.
+/// A rate above 1_000 bps (BET_FEE_MAX_BPS) is rejected.
 #[test]
 #[should_panic]
 fn set_fee_config_rejects_rate_above_max() {
     let (env, client, _cid, admin, _token) = setup();
     let recipient = Address::generate(&env);
-    client.set_fee_config(&admin, &10_001, &recipient);
+    client.set_fee_config(&admin, &1_001, &recipient);
 }
 
 /// Only the treasury recipient may change the fee config.
@@ -129,7 +129,7 @@ fn set_fee_config_emits_event() {
                     Symbol::new(&env, EVENT_SCHEMA_VERSION),
                 )
                     .into_val(&env),
-                (150u32, recipient).into_val(&env),
+                (0i128, Some(admin.clone()), 150i128, recipient).into_val(&env),
             ),
         ]
     );
@@ -250,4 +250,34 @@ fn place_bet_with_zero_fee_takes_nothing() {
         bet,
         "contract keeps the full stake when there is no fee"
     );
+}
+
+
+/// #1624 — Fee rounding is floor division, including zero and odd amounts.
+#[test]
+fn protocol_fee_rounding_handles_zero_and_odd_amounts() {
+    assert_eq!(PredinexContract::calc_protocol_fee(0, 250), Some(0));
+    assert_eq!(PredinexContract::calc_protocol_fee(1, 250), Some(0));
+    assert_eq!(PredinexContract::calc_protocol_fee(10_001, 250), Some(250));
+    assert_eq!(PredinexContract::calc_protocol_fee(4_000_001, 250), Some(100_000));
+}
+
+/// #1624 — Very large amounts must not overflow an intermediate multiply.
+#[test]
+fn protocol_fee_rounding_handles_max_i128_amounts() {
+    let amount = i128::MAX;
+    let expected_250 = (amount / 10_000) * 250 + ((amount % 10_000) * 250) / 10_000;
+    let expected_1_000 = (amount / 10_000) * 1_000 + ((amount % 10_000) * 1_000) / 10_000;
+
+    assert_eq!(PredinexContract::calc_protocol_fee(amount, 250), Some(expected_250));
+    assert_eq!(PredinexContract::calc_protocol_fee(amount, 1_000), Some(expected_1_000));
+    assert_eq!(PredinexContract::calc_protocol_fee(amount, 10_000), Some(amount));
+}
+
+/// Invalid signs and rates above 100% are rejected deterministically.
+#[test]
+fn protocol_fee_rounding_rejects_invalid_inputs() {
+    assert_eq!(PredinexContract::calc_protocol_fee(-1, 250), None);
+    assert_eq!(PredinexContract::calc_protocol_fee(1, -1), None);
+    assert_eq!(PredinexContract::calc_protocol_fee(1, 10_001), None);
 }
